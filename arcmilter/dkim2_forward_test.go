@@ -455,6 +455,12 @@ func TestDKIM2ForwardingInfersObservedFanout(t *testing.T) {
 		{"single recipient", []string{"<carol@destination.example>"}, false},
 		{"duplicate with domain case", []string{"<carol@destination.example>", "<carol@DESTINATION.EXAMPLE>"}, false},
 		{"duplicate hidden recipient with domain case", []string{"<hidden@destination.example>", "<hidden@DESTINATION.EXAMPLE>"}, false},
+		{"duplicate visible quoted local", []string{"<carol@destination.example>", `<"carol"@destination.example>`}, false},
+		{"duplicate hidden quoted local", []string{"<hidden@destination.example>", `<"hidden"@destination.example>`}, false},
+		{"duplicate hidden quoted pairs", []string{"<hidden@destination.example>", `<"h\id\den"@destination.example>`}, false},
+		{"duplicate hidden empty quoted local", []string{`<""@destination.example>`, `<""@destination.example>`}, false},
+		{"duplicate hidden source route", []string{"<hidden@destination.example>", "<@relay.example:hidden@destination.example>"}, false},
+		{"duplicate hidden Postmaster", []string{"<Postmaster@destination.example>", `<"postmaster"@destination.example>`}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newDKIM2ForwardFixture(t, false)
@@ -474,10 +480,42 @@ func TestDKIM2ForwardingInfersObservedFanout(t *testing.T) {
 			if len(parsed.Signatures) != 2 || slices.Contains(parsed.Signatures[1].Flags, "exploded") != tc.exploded {
 				t.Fatalf("unexpected observed fanout signature: %+v", parsed.Signatures)
 			}
+			if strings.Contains(tc.name, "quoted") || strings.Contains(tc.name, "source route") || strings.Contains(tc.name, "Postmaster") {
+				for _, recipient := range tc.recipients {
+					if !slices.Contains(parsed.Signatures[1].Recipients, recipient) {
+						t.Fatalf("rt= did not preserve recipient path %q: %+v", recipient, parsed.Signatures[1].Recipients)
+					}
+				}
+			}
 			if result := dkim2.Verify(m.wire(), outgoing, dkim2.VerifyOptions{Resolver: f.records}); result.Status != dkim2.Pass {
 				t.Fatalf("observed fanout authentication: %s: %v", result.Status, result.Err)
 			}
 		})
+	}
+}
+
+func TestDKIM2ForwardingKeepsDistinctLocalParts(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		recipients []string
+	}{
+		{"different case", []string{"<hidden@destination.example>", `<"Hidden"@destination.example>`}},
+		{"different quoted value", []string{"<hidden@destination.example>", `<"hidden+"@destination.example>`}},
+		{"literal quote is mailbox data", []string{"<hidden@destination.example>", `<"\"hidden\""@destination.example>`}},
+		{"leading at is mailbox data", []string{"<hidden@destination.example>", `<"@relay.example:hidden"@destination.example>`}},
+		{"different Unicode spelling", []string{"<é@destination.example>", "<\"e\u0301\"@destination.example>"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !multipleDKIM2Recipients(tc.recipients) {
+				t.Fatalf("distinct local-parts were coalesced: %q", tc.recipients)
+			}
+		})
+	}
+}
+
+func TestDKIM2MailboxRejectsUnquotedEmptyLocalPart(t *testing.T) {
+	if _, err := dkim2Mailbox("<@destination.example>"); err == nil {
+		t.Fatal("unquoted empty local-part was accepted as a mailbox")
 	}
 }
 
@@ -623,7 +661,7 @@ func TestDKIM2ForwardingReceiveInsertionFailureReleasesCapacity(t *testing.T) {
 }
 
 func TestDKIM2ForwardingRejectsInvalidContext(t *testing.T) {
-	for _, name := range []string{"invalid ID", "empty context", "duplicate", "untrusted", "untrusted missing", "sender domain mismatch", "hidden mixed recipients", "prior signature changed", "valid prior signature swapped", "stored bytes changed", "expired corrupt context", "linked context", "unsafe context permissions", "DNS failure", "insert failure", "context deletion failure"} {
+	for _, name := range []string{"invalid ID", "empty context", "duplicate", "untrusted", "untrusted missing", "sender domain mismatch", "hidden mixed recipients", "distinct hidden local case", "prior signature changed", "valid prior signature swapped", "stored bytes changed", "expired corrupt context", "linked context", "unsafe context permissions", "DNS failure", "insert failure", "context deletion failure"} {
 		t.Run(name, func(t *testing.T) {
 			f := newDKIM2ForwardFixture(t, false)
 			s := f.session(t, "send", "127.0.0.1")
@@ -646,6 +684,8 @@ func TestDKIM2ForwardingRejectsInvalidContext(t *testing.T) {
 				outgoing.MailFrom = "<bounce@unrelated.example>"
 			case "hidden mixed recipients":
 				outgoing.RcptTo = append(outgoing.RcptTo, "<hidden@destination.example>")
+			case "distinct hidden local case":
+				outgoing.RcptTo = []string{"<hidden@destination.example>", `<"Hidden"@destination.example>`}
 			case "prior signature changed":
 				parsed, err := dkim2.Parse(wire)
 				if err != nil {

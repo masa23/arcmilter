@@ -111,7 +111,7 @@ func visibleDKIM2Recipients(headers, recipients []string) bool {
 			return false
 		}
 		for _, address := range addresses {
-			mailbox, err := dkim2Mailbox(address.Address)
+			mailbox, err := dkim2DecodedMailbox(address.Address)
 			if err != nil {
 				return false
 			}
@@ -126,7 +126,7 @@ func visibleDKIM2Recipients(headers, recipients []string) bool {
 		if err != nil {
 			return false
 		}
-		mailbox, err := dkim2Mailbox(address.Address)
+		mailbox, err := dkim2DecodedMailbox(address.Address)
 		if err != nil || !visible[mailbox] {
 			return false
 		}
@@ -149,24 +149,87 @@ func dkim2Mailbox(address string) (string, error) {
 	if strings.HasPrefix(address, "<") && strings.HasSuffix(address, ">") {
 		address = address[1 : len(address)-1]
 	}
+	// Source routes select a relay, not another destination mailbox. The
+	// complete SMTP path is still retained in rt=; this key is for comparing
+	// recipients only.
+	if strings.HasPrefix(address, "@") {
+		route, mailbox, ok := strings.Cut(address, ":")
+		if !ok || mailbox == "" {
+			return "", errors.New("DKIM2 mailbox has an invalid source route")
+		}
+		for _, name := range strings.Split(route, ",") {
+			if !strings.HasPrefix(name, "@") {
+				return "", errors.New("DKIM2 mailbox has an invalid source route")
+			}
+			if _, err := normalizeDKIM2Domain(name[1:]); err != nil {
+				return "", err
+			}
+		}
+		address = mailbox
+	}
+	at := strings.LastIndexByte(address, '@')
+	if at > 0 && address[0] == '"' {
+		local, err := dkim2LocalPartKey(address[:at])
+		if err != nil {
+			return "", err
+		}
+		address = local + address[at:]
+	}
+	return dkim2DecodedMailbox(address)
+}
+
+// Compare a decoded mailbox value, whether from net/mail or dkim2Mailbox.
+// A leading quotation mark in its local-part is data, not SMTP syntax.
+func dkim2DecodedMailbox(address string) (string, error) {
 	if len(address) == len("Postmaster") && strings.EqualFold(address, "Postmaster") {
 		return "postmaster", nil
 	}
 	at := strings.LastIndexByte(address, '@')
-	if at <= 0 {
+	if at < 0 {
 		return "", errors.New("DKIM2 mailbox has no domain")
+	}
+	local := address[:at]
+	// RFC 5321 reserves only the ASCII Postmaster local-part as
+	// case-insensitive. Other local-parts retain their exact case.
+	if len(local) == len("postmaster") && strings.EqualFold(local, "postmaster") {
+		local = "postmaster"
 	}
 	domain := address[at+1:]
 	if strings.HasPrefix(domain, "[") {
 		// Preserve the existing address-literal comparison. mmauth validates
 		// literal SMTP paths before signing; IDNA applies only to DNS names.
-		return address[:at+1] + strings.ToLower(domain), nil
+		return local + "@" + strings.ToLower(domain), nil
 	}
 	domain, err := normalizeDKIM2Domain(domain)
 	if err != nil {
 		return "", err
 	}
-	return address[:at+1] + domain, nil
+	return local + "@" + domain, nil
+}
+
+func dkim2LocalPartKey(local string) (string, error) {
+	if len(local) < 2 || local[len(local)-1] != '"' {
+		return "", errors.New("DKIM2 mailbox has an unterminated quoted local-part")
+	}
+	var unquoted strings.Builder
+	unquoted.Grow(len(local) - 2)
+	for i := 1; i < len(local)-1; i++ {
+		c := local[i]
+		if c == '\\' {
+			i++
+			if i >= len(local)-1 {
+				return "", errors.New("DKIM2 mailbox has an incomplete quoted-pair")
+			}
+			c = local[i]
+		} else if c == '"' {
+			return "", errors.New("DKIM2 mailbox has an unescaped quote")
+		}
+		if c < 32 || c == 127 {
+			return "", errors.New("DKIM2 mailbox has a control character")
+		}
+		unquoted.WriteByte(c)
+	}
+	return unquoted.String(), nil
 }
 
 // DKIM2Sign は未署名の送信原文に初回署名を作る。

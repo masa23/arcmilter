@@ -174,6 +174,12 @@ func TestDKIM2EAIVisibleRecipients(t *testing.T) {
 		{"quoted less-than differs from unquoted", `"<bob"@example.test`, "bob@example.test", false},
 		{"unquoted differs from quoted less-than", "bob@example.test", `"<bob"@example.test`, false},
 		{"same quoted less-than", `"<bob"@example.test`, `"<bob"@example.test`, true},
+		{"literal quote local is hidden", `"\"hidden\""@example.test`, "hidden@example.test", false},
+		{"literal quote recipient differs", "hidden@example.test", `"\"hidden\""@example.test`, false},
+		{"same literal quote mailbox", `"\"hidden\""@example.test`, `"\"hidden\""@example.test`, true},
+		{"optional local quotes", "hidden@example.test", `"hidden"@example.test`, true},
+		{"leading at local is hidden", `"@relay.example:hidden"@example.test`, "hidden@example.test", false},
+		{"same leading at mailbox", `"@relay.example:hidden"@example.test`, `"@relay.example:hidden"@example.test`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := visibleDKIM2Recipients([]string{"To: " + tc.header + "\r\n"}, []string{"<" + tc.recipient + ">"})
